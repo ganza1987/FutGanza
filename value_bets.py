@@ -257,24 +257,30 @@ def calcular_fuerzas(conn, fecha_corte: str | None = None):
 
     cur = conn.cursor(cursor_factory=psycopg2.extras.RealDictCursor)
 
+    # En `partidos` tambien hay partidos FUTUROS con cuotas (goles NULL). Un equipo que solo tiene partidos
+    # futuros (liga nueva en las cuotas) da avg() = NULL: se ignora en vez de romper todo el calculo
+    # (la deteccion de valor fallaba asi desde el 2026-10-24).
     # --- Goles ---
     cur.execute(f"""
         SELECT liga_id, avg(goles_local) as avg_home, avg(goles_visitante) as avg_away
         FROM partidos {where_fecha} GROUP BY liga_id
     """, params)
-    liga_avg_goles = {r["liga_id"]: (float(r["avg_home"]), float(r["avg_away"])) for r in cur.fetchall()}
+    liga_avg_goles = {r["liga_id"]: (float(r["avg_home"]), float(r["avg_away"])) for r in cur.fetchall()
+                  if r["avg_home"] is not None and r["avg_away"] is not None}
 
     cur.execute(f"""
         SELECT liga_id, equipo_local as team, avg(goles_local) as gf, avg(goles_visitante) as ga
         FROM partidos {where_fecha} GROUP BY liga_id, equipo_local
     """, params)
-    team_home_goles = {(r["liga_id"], r["team"]): (float(r["gf"]), float(r["ga"])) for r in cur.fetchall()}
+    team_home_goles = {(r["liga_id"], r["team"]): (float(r["gf"]), float(r["ga"])) for r in cur.fetchall()
+                   if r["gf"] is not None and r["ga"] is not None}
 
     cur.execute(f"""
         SELECT liga_id, equipo_visitante as team, avg(goles_visitante) as gf, avg(goles_local) as ga
         FROM partidos {where_fecha} GROUP BY liga_id, equipo_visitante
     """, params)
-    team_away_goles = {(r["liga_id"], r["team"]): (float(r["gf"]), float(r["ga"])) for r in cur.fetchall()}
+    team_away_goles = {(r["liga_id"], r["team"]): (float(r["gf"]), float(r["ga"])) for r in cur.fetchall()
+                   if r["gf"] is not None and r["ga"] is not None}
 
     # --- Corners (excluye filas 0-0 contaminadas) ---
     where_corners = where_fecha + (" AND" if where_fecha else "WHERE") + \
@@ -283,19 +289,22 @@ def calcular_fuerzas(conn, fecha_corte: str | None = None):
         SELECT liga_id, avg(corners_local) as avg_home, avg(corners_visitante) as avg_away
         FROM partidos {where_corners} GROUP BY liga_id
     """, params)
-    liga_avg_corners = {r["liga_id"]: (float(r["avg_home"]), float(r["avg_away"])) for r in cur.fetchall()}
+    liga_avg_corners = {r["liga_id"]: (float(r["avg_home"]), float(r["avg_away"])) for r in cur.fetchall()
+                  if r["avg_home"] is not None and r["avg_away"] is not None}
 
     cur.execute(f"""
         SELECT liga_id, equipo_local as team, avg(corners_local) as gf, avg(corners_visitante) as ga
         FROM partidos {where_corners} GROUP BY liga_id, equipo_local
     """, params)
-    team_home_corners = {(r["liga_id"], r["team"]): (float(r["gf"]), float(r["ga"])) for r in cur.fetchall()}
+    team_home_corners = {(r["liga_id"], r["team"]): (float(r["gf"]), float(r["ga"])) for r in cur.fetchall()
+                   if r["gf"] is not None and r["ga"] is not None}
 
     cur.execute(f"""
         SELECT liga_id, equipo_visitante as team, avg(corners_visitante) as gf, avg(corners_local) as ga
         FROM partidos {where_corners} GROUP BY liga_id, equipo_visitante
     """, params)
-    team_away_corners = {(r["liga_id"], r["team"]): (float(r["gf"]), float(r["ga"])) for r in cur.fetchall()}
+    team_away_corners = {(r["liga_id"], r["team"]): (float(r["gf"]), float(r["ga"])) for r in cur.fetchall()
+                   if r["gf"] is not None and r["ga"] is not None}
 
     # --- Tiros a puerta (excluye filas 0-0 contaminadas). Se usan SOLO
     # para BTTS: combinado con el modelo de goles, reduce el ruido de la
@@ -309,19 +318,22 @@ def calcular_fuerzas(conn, fecha_corte: str | None = None):
         SELECT liga_id, avg(tiros_puerta_local) as avg_home, avg(tiros_puerta_visitante) as avg_away
         FROM partidos {where_shots} GROUP BY liga_id
     """, params)
-    liga_avg_shots = {r["liga_id"]: (float(r["avg_home"]), float(r["avg_away"])) for r in cur.fetchall()}
+    liga_avg_shots = {r["liga_id"]: (float(r["avg_home"]), float(r["avg_away"])) for r in cur.fetchall()
+                  if r["avg_home"] is not None and r["avg_away"] is not None}
 
     cur.execute(f"""
         SELECT liga_id, equipo_local as team, avg(tiros_puerta_local) as gf, avg(tiros_puerta_visitante) as ga
         FROM partidos {where_shots} GROUP BY liga_id, equipo_local
     """, params)
-    team_home_shots = {(r["liga_id"], r["team"]): (float(r["gf"]), float(r["ga"])) for r in cur.fetchall()}
+    team_home_shots = {(r["liga_id"], r["team"]): (float(r["gf"]), float(r["ga"])) for r in cur.fetchall()
+                   if r["gf"] is not None and r["ga"] is not None}
 
     cur.execute(f"""
         SELECT liga_id, equipo_visitante as team, avg(tiros_puerta_visitante) as gf, avg(tiros_puerta_local) as ga
         FROM partidos {where_shots} GROUP BY liga_id, equipo_visitante
     """, params)
-    team_away_shots = {(r["liga_id"], r["team"]): (float(r["gf"]), float(r["ga"])) for r in cur.fetchall()}
+    team_away_shots = {(r["liga_id"], r["team"]): (float(r["gf"]), float(r["ga"])) for r in cur.fetchall()
+                   if r["gf"] is not None and r["ga"] is not None}
 
     return {
         "liga_avg_goles": liga_avg_goles,
