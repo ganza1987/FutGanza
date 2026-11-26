@@ -29,7 +29,7 @@ from database import get_conn, DB_TYPE
 
 logger = logging.getLogger(__name__)
 
-APIFOOTBALL_KEY = os.getenv("APIFOOTBALL_KEY", "")
+APIFOOTBALL_KEY = os.getenv("APIFOOTBALL_KEY") or os.getenv("API_FOOTBALL_KEY", "")
 APIFOOTBALL_URL = "https://v3.football.api-sports.io"
 
 # IDs de liga (API-Football) sin cobertura de cuotas. Evita llamadas inútiles.
@@ -53,6 +53,9 @@ async def fetch_odds_for_fixture(fixture_id: int) -> list:
         )
         r.raise_for_status()
         data = r.json()
+        # Clave invalida o cuota agotada llegan como 200 OK sin resultados
+        if data.get("errors"):
+            raise RuntimeError(f"API-Football: {data['errors']}")
         return data.get("response", [])
 
 
@@ -99,11 +102,12 @@ def _save_odds_response(fixture_id: int, liga_id: int | None, response: list) ->
     return saved
 
 
-async def fetch_and_store_odds(fixture_id: int, liga_id: int | None = None) -> int:
+async def fetch_and_store_odds(fixture_id: int, liga_id: int | None = None) -> int | None:
     """Punto de entrada público. Descarga y guarda las cuotas de un partido
     si la liga tiene cobertura conocida. Nunca lanza excepción hacia fuera
     (solo registra el warning) para no romper el flujo del scheduler si la
-    API de odds falla puntualmente."""
+    API de odds falla puntualmente. Devuelve None si fallo (0 = no hay
+    cuotas publicadas)."""
     if liga_id in LIGAS_SIN_ODDS:
         return 0
     try:
@@ -114,7 +118,7 @@ async def fetch_and_store_odds(fixture_id: int, liga_id: int | None = None) -> i
         return saved
     except Exception as e:
         logger.warning(f"fetch_and_store_odds({fixture_id}): {type(e).__name__}: {e}")
-        return 0
+        return None
 
 
 def guardar_partido_pendiente(fixture_id: int, api_league_id: int, fecha, equipo_local: str, equipo_visitante: str) -> bool:

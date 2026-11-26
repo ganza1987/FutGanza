@@ -10,7 +10,7 @@ from datetime import datetime
 logger = logging.getLogger(__name__)
 logging.basicConfig(level=logging.INFO)
 ANTHROPIC_API_KEY  = os.getenv("ANTHROPIC_API_KEY", "")
-APIFOOTBALL_KEY    = os.getenv("APIFOOTBALL_KEY", "")
+APIFOOTBALL_KEY    = os.getenv("APIFOOTBALL_KEY") or os.getenv("API_FOOTBALL_KEY", "")
 HIGHLIGHTLY_KEY    = os.getenv("HIGHLIGHTLY_KEY", "")
 DATABASE_URL       = os.getenv("DATABASE_URL", "")
 ANTHROPIC_URL      = "https://api.anthropic.com/v1/messages"

@@ -96,6 +96,9 @@ def _partir_mensaje(mensaje: str, limite: int = TELEGRAM_MAX_CHARS) -> list[str]
     return trozos
 
 
+envios_fallidos = 0  # si no es 0 al terminar, la ejecucion sale en rojo
+
+
 def notificar_telegram(mensaje: str):
     """Manda un mensaje a todos los chats configurados en NOTIFY_CHAT_IDS.
     Si falta el token o no hay chats configurados, no hace nada (no es un
@@ -106,6 +109,7 @@ def notificar_telegram(mensaje: str):
     llegara ningun aviso). Si Telegram rechaza el formato Markdown (ej. un
     nombre de equipo con guion bajo o asterisco), se reintenta en texto
     plano para que el aviso llegue igualmente."""
+    global envios_fallidos
     if not TELEGRAM_TOKEN or not NOTIFY_CHAT_IDS:
         return
     url = f"https://api.telegram.org/bot{TELEGRAM_TOKEN}/sendMessage"
@@ -116,9 +120,12 @@ def notificar_telegram(mensaje: str):
                 if r.status_code == 400 and "parse entities" in r.text:
                     r = requests.post(url, json={"chat_id": chat_id, "text": trozo}, timeout=15)
                 if r.status_code != 200:
-                    print(f"[AVISO] No se pudo notificar a {chat_id}: {r.text}")
+                    envios_fallidos += 1
+                    print(f"[AVISO] No se pudo notificar a {chat_id}: {r.text}\n{trozo}")
             except Exception as e:
-                print(f"[AVISO] Error notificando a Telegram: {e}")
+                envios_fallidos += 1
+                # Sin la URL del error: lleva el token dentro
+                print(f"[AVISO] Error notificando a Telegram: {type(e).__name__}\n{trozo}")
 
 
 # Liga sin datos reales de corners/tarjetas (Urvalsdeild, Islandia) --
@@ -1143,6 +1150,8 @@ def main():
             modo_en_vivo(conn)
     finally:
         conn.close()
+    if envios_fallidos:
+        sys.exit(f"::error::Telegram rechazo {envios_fallidos} envio(s)")
 
 
 if __name__ == "__main__":

@@ -19,18 +19,23 @@ import asyncio
 import logging
 import httpx
 from datetime import datetime, timezone, timedelta
+from zoneinfo import ZoneInfo
 
 from analyzer import analyze_match, analyze_match_with_picks
 from bot_handler import send_message, split_message
 from database import add_pick, get_pending_picks_to_verify, update_pick_result
 from odds_handler import fetch_and_store_odds, guardar_partido_pendiente
 import value_bets
+from temporadas import extraer_temporada_actual
 
 logger = logging.getLogger(__name__)
 
+# Fallos que no cortan la ejecucion pero deben dejarla en rojo (ver run_analisis.py)
+errores: list[str] = []
+
 ALERT_HOURS      = int(os.getenv("ALERT_HOURS", "2"))
 CHAT_IDS_ENV     = os.getenv("NOTIFY_CHAT_IDS", "")
-APIFOOTBALL_KEY  = os.getenv("APIFOOTBALL_KEY", "")
+APIFOOTBALL_KEY  = os.getenv("APIFOOTBALL_KEY") or os.getenv("API_FOOTBALL_KEY", "")
 APIFOOTBALL_URL  = "https://v3.football.api-sports.io"
 
 # ── Candado anti-solapamiento: evita que dos analisis corran a la vez ─────────
@@ -82,21 +87,6 @@ def get_notify_chat_ids() -> list[str]:
     return [c.strip() for c in CHAT_IDS_ENV.split(",") if c.strip()]
 
 
-def spain_offset() -> int:
-    """Return UTC offset for Spain (1 in winter, 2 in summer)."""
-    now = datetime.now(timezone.utc)
-    year = now.year
-    dst_start = datetime(year, 3, 31, 1, 0, tzinfo=timezone.utc)
-    dst_end   = datetime(year, 10, 27, 1, 0, tzinfo=timezone.utc)
-    if dst_start <= now < dst_end:
-        return 2
-    return 1
-
-
-def to_utc_hour(spain_hour: int) -> int:
-    return spain_hour - spain_offset()
-
-
 async def apif_get(endpoint: str, params: dict) -> dict:
     headers = {
         "x-apisports-key": APIFOOTBALL_KEY,
@@ -121,6 +111,18 @@ async def get_todays_fixtures(league_id: int, season: int) -> list[dict]:
         "date": today,
     })
     return data.get("response", [])
+
+
+async def get_current_season(league_id: int, diag: dict) -> int | None:
+    """Temporada activa de la liga (ver temporadas.py). None si no se puede
+    saber; si es por un error de la API, queda anotado en diag."""
+    data = await apif_get("leagues", {"id": league_id, "current": "true"})
+    error = data.get("_error") or data.get("errors")
+    temporada = None if error else extraer_temporada_actual(data)
+    if temporada is None:
+        diag[league_id] = {"raw": 0, "error": error or None}
+        return None
+    return temporada[0]
 
 
 async def get_upcoming_fixtures(league_id: int, season: int, hours_ahead: int = 30, diag: dict | None = None) -> list[dict]:
@@ -323,13 +325,16 @@ async def _send_daily_analysis_impl(leagues: dict, region_name: str, region_emoj
 
     await verify_pending_picks()
 
-    season = datetime.now(timezone.utc).year
     all_fixtures = []
     diag: dict = {}
+    cuotas_fallidas = 0
 
     logger.info(f"Fetching {region_name} fixtures for {datetime.now(timezone.utc).strftime('%Y-%m-%d')}...")
 
     for league_id, league_name in leagues.items():
+        season = await get_current_season(league_id, diag)
+        if season is None:
+            continue
         fixtures = await get_upcoming_fixtures(league_id, season, diag=diag)
         for fix in fixtures:
             home = fix["teams"]["home"]["name"]
@@ -365,8 +370,23 @@ async def _send_daily_analysis_impl(leagues: dict, region_name: str, region_emoj
             # NOTHING dentro de guardar_partido_pendiente).
             if kickoff_dt is not None:
                 guardar_partido_pendiente(fixture_id, league_id, kickoff_dt, home, away)
-            await fetch_and_store_odds(fixture_id, league_id)
+            if await fetch_and_store_odds(fixture_id, league_id) is None:
+                cuotas_fallidas += 1
         await asyncio.sleep(0.5)
+
+    fallidas = [leagues[i] for i, info in diag.items() if info.get("error")]
+    if fallidas and len(fallidas) == len(leagues):
+        detalle = str(next(iter(diag.values()))["error"])[:150]
+        for chat_id in chat_ids:
+            await send_message(chat_id,
+                f"⚠️ {region_name}: API-Football ha fallado en todas las ligas.\n{detalle}"
+            )
+        # Excepcion para que run_analisis libere la reserva y se reintente
+        raise RuntimeError(f"API-Football ha fallado en todas las ligas: {detalle}")
+    if fallidas:
+        errores.append(f"API-Football fallo en: {', '.join(fallidas)}")
+    if cuotas_fallidas:
+        errores.append(f"No se pudieron descargar las cuotas de {cuotas_fallidas} partido(s)")
 
     if solo_cuotas:
         logger.info(
@@ -414,7 +434,7 @@ async def _send_daily_analysis_impl(leagues: dict, region_name: str, region_emoj
 
         try:
             ko = datetime.fromisoformat(kickoff.replace("Z", "+00:00"))
-            spain_ko = ko + timedelta(hours=spain_offset())
+            spain_ko = ko.astimezone(ZoneInfo("Europe/Madrid"))
             ko_str = spain_ko.strftime("%H:%M")
             ko_date_str = spain_ko.strftime("%d/%m/%Y")
         except Exception:
@@ -481,23 +501,11 @@ async def send_daily_ligas_con_datos_analysis_mediodia():
 
 
 async def _ejecutar_deteccion_de_valor():
-    """Corre value_bets.py justo despues de mandar el analisis del ciclo
-    (06:00 o 12:30), en vez de esperar al cron de GitHub Actions -- ese cron
-    se retrasa entre 3 y 5 horas y media de forma variable dia a dia (ver
-    sesion de analisis "ajustar horario edge", 2026-09-13), justo cuando las
-    lineas de las casas de apuestas todavia se estan moviendo. Este proceso
-    (scheduler.py) SI dispara con precision a las 06:00/12:30 hora Espana
-    porque corre en un bucle propio en Railway, no en un cron externo.
+    """Corre value_bets.py justo despues de cada ciclo, para no esperar al
+    cron de value_bets_diario.yml (que llega con horas de retraso y queda como
+    red de seguridad; la deduplicacion evita avisos repetidos).
 
-    value_bets.py usa psycopg2 (sincrono), asi que se ejecuta en un hilo
-    aparte con asyncio.to_thread para no bloquear el resto del event loop
-    (los webhooks de Telegram siguen respondiendo mientras tanto).
-
-    El workflow de GitHub Actions (value_bets_diario.yml) se deja tal cual
-    como red de seguridad -- si este proceso se reinicia justo en mitad del
-    ciclo y se pierde esta llamada, el cron (aunque tarde) lo acaba
-    cubriendo igualmente. Gracias a la deduplicacion por partido+mercado,
-    correr los dos no genera avisos duplicados."""
+    value_bets.py es sincrono (psycopg2), por eso va en un hilo aparte."""
     def _run():
         conn = value_bets.get_conn()
         try:
@@ -509,3 +517,5 @@ async def _ejecutar_deteccion_de_valor():
         await asyncio.to_thread(_run)
     except Exception as e:
         logger.error(f"Error ejecutando deteccion de valor tras el analisis: {e}")
+        # No se relanza: el analisis ya se envio y reintentar lo duplicaria
+        errores.append(f"Fallo la deteccion de valor: {e}")

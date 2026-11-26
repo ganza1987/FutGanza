@@ -33,6 +33,7 @@ from zoneinfo import ZoneInfo
 import bot_handler
 import database
 import scheduler
+import value_bets
 
 logging.basicConfig(level=logging.INFO, format="%(asctime)s [%(levelname)s] %(message)s")
 logger = logging.getLogger(__name__)
@@ -87,6 +88,16 @@ async def main(modo: str):
         if reservado:
             database.liberar_aviso(modo, fecha)
         anotar("error", f"Telegram RECHAZO {bot_handler.envios_fallidos} envio(s) (token o chat id incorrectos?): ver el registro.")
+        raise SystemExit(1)
+
+    # Fallos parciales: ejecucion en rojo, pero sin liberar la reserva para no
+    # repetir lo que si se envio
+    problemas = list(scheduler.errores)
+    if value_bets.envios_fallidos:
+        problemas.append(f"Telegram rechazo {value_bets.envios_fallidos} aviso(s) de valor (ver el registro)")
+    if problemas:
+        for p in problemas:
+            anotar("error", f"'{modo}': {p}")
         raise SystemExit(1)
     anotar("notice", f"'{modo}' de {fecha} completado.")
 

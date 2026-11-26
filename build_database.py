@@ -22,8 +22,11 @@ Necesitas tener configuradas 2 variables de entorno antes de correrlo:
 import os
 import time
 import sys
+from datetime import date
 import requests
 import psycopg2
+
+from temporadas import extraer_temporada_actual
 
 # ---------------------------------------------------------------------------
 # CONFIGURACION: aqui defines que ligas y que temporada quieres descargar
@@ -42,7 +45,10 @@ LIGAS = [
     {"api_league_id": 253, "nombre": "Major League Soccer", "pais": "EEUU"},
 ]
 
-TEMPORADA = 2026  # temporada que quieres descargar
+# La temporada de cada liga se pregunta a la API (ver temporadas.py). Durante
+# estos dias tras arrancar una temporada nueva se repasa tambien la anterior,
+# para no perder sus ultimos resultados.
+DIAS_REPASO_TEMPORADA_ANTERIOR = 60
 
 API_BASE_URL = "https://v3.football.api-sports.io"
 
@@ -128,14 +134,52 @@ def cabeceras_api():
     return {"x-apisports-key": api_key}
 
 
-def obtener_partidos_finalizados(league_id, season):
-    """Devuelve la lista de partidos ya jugados (status FT) de una liga/temporada."""
-    url = f"{API_BASE_URL}/fixtures"
-    params = {"league": league_id, "season": season, "status": "FT"}
-    resp = requests.get(url, headers=cabeceras_api(), params=params, timeout=30)
+def pedir_api(endpoint, params):
+    """GET a API-Football que tambien falla con los errores "blandos": clave
+    invalida o cuota agotada llegan como 200 OK con la respuesta vacia y el
+    aviso en "errors". Tratarlos como vacio guardaba estadisticas a 0 encima de
+    las buenas."""
+    resp = requests.get(f"{API_BASE_URL}/{endpoint}", headers=cabeceras_api(), params=params, timeout=30)
     resp.raise_for_status()
     data = resp.json()
-    return data.get("response", [])
+    if data.get("errors"):
+        raise requests.exceptions.RequestException(f"API-Football: {data['errors']}")
+    return data
+
+
+def obtener_temporada_actual(league_id):
+    return extraer_temporada_actual(pedir_api("leagues", {"id": league_id, "current": "true"}))
+
+
+def obtener_partidos_finalizados(league_id, season):
+    """Devuelve la lista de partidos ya jugados (status FT) de una liga/temporada."""
+    return pedir_api("fixtures", {"league": league_id, "season": season, "status": "FT"}).get("response", [])
+
+
+def ids_con_resultado(conn, fixture_ids):
+    with conn.cursor() as cur:
+        cur.execute(
+            "SELECT api_fixture_id FROM partidos WHERE api_fixture_id = ANY(%s) AND goles_local IS NOT NULL",
+            (list(fixture_ids),),
+        )
+        return {fila[0] for fila in cur.fetchall()}
+
+
+def partidos_a_ingerir(conn, league_id):
+    """Partidos finalizados de la temporada actual y, si acaba de empezar,
+    tambien los de la anterior que aun no tengan resultado guardado."""
+    temporada = obtener_temporada_actual(league_id)
+    if temporada is None:
+        print("La API no marca ninguna temporada activa para esta liga.")
+        return []
+    year, inicio = temporada
+    print(f"Temporada activa: {year}")
+    partidos = obtener_partidos_finalizados(league_id, year)
+    if inicio and (date.today() - inicio).days <= DIAS_REPASO_TEMPORADA_ANTERIOR:
+        anteriores = obtener_partidos_finalizados(league_id, year - 1)
+        ya = ids_con_resultado(conn, [f["fixture"]["id"] for f in anteriores])
+        partidos = [f for f in anteriores if f["fixture"]["id"] not in ya] + partidos
+    return partidos
 
 
 def obtener_estadisticas_partido(fixture_id, intentos=3):
@@ -145,13 +189,9 @@ def obtener_estadisticas_partido(fixture_id, intentos=3):
     la API en UN partido (visto el 10, 16 y 18 de octubre de 2026) tiraba toda la
     ingesta y dejaba sin guardar el resto de partidos y ligas.
     """
-    url = f"{API_BASE_URL}/fixtures/statistics"
-    params = {"fixture": fixture_id}
     for intento in range(1, intentos + 1):
         try:
-            resp = requests.get(url, headers=cabeceras_api(), params=params, timeout=30)
-            resp.raise_for_status()
-            return resp.json().get("response", [])
+            return pedir_api("fixtures/statistics", {"fixture": fixture_id}).get("response", [])
         except requests.exceptions.RequestException as e:
             print(f"    (intento {intento}/{intentos} fallido para el partido {fixture_id}: {e})")
             if intento < intentos:
@@ -272,7 +312,7 @@ def main():
 
         print("Pidiendo partidos finalizados a API-Football...")
         try:
-            partidos = obtener_partidos_finalizados(liga["api_league_id"], TEMPORADA)
+            partidos = partidos_a_ingerir(conn, liga["api_league_id"])
         except requests.exceptions.RequestException as e:
             print(f"::warning::{liga['nombre']}: no se pudieron pedir los partidos ({e}); se salta la liga.")
             ligas_fallidas.append(liga["nombre"])
@@ -304,6 +344,9 @@ def main():
             + (f" y ligas sin procesar: {', '.join(ligas_fallidas)}" if ligas_fallidas else "")
             + ". Se reintentan en la siguiente ejecucion."
         )
+    if len(ligas_fallidas) == len(LIGAS):
+        print("::error::Ninguna liga se pudo procesar (revisa la clave y la cuota de API-Football).")
+        sys.exit(1)
 
 
 if __name__ == "__main__":

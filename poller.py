@@ -3,7 +3,7 @@ import requests
 import time
 from datetime import datetime, timezone
 
-API_KEY = os.getenv("APIFOOTBALL_KEY", "")
+API_KEY = os.getenv("APIFOOTBALL_KEY") or os.getenv("API_FOOTBALL_KEY", "")
 FIXTURE_ID = 1494220  # BK Häcken vs AIK Stockholm
 
 HEADERS = {"x-apisports-key": API_KEY}
