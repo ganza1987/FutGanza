@@ -25,6 +25,7 @@ from analyzer import analyze_match, analyze_match_with_picks
 from bot_handler import send_message, split_message
 from database import add_pick, get_pending_picks_to_verify, update_pick_result
 from odds_handler import fetch_and_store_odds, guardar_partido_pendiente
+import metodo_mercado
 import value_bets
 from temporadas import extraer_temporada_actual
 
@@ -388,6 +389,9 @@ async def _send_daily_analysis_impl(leagues: dict, region_name: str, region_emoj
     if cuotas_fallidas:
         errores.append(f"No se pudieron descargar las cuotas de {cuotas_fallidas} partido(s)")
 
+    # Aqui y no al final: con las cuotas recien capturadas
+    await _ejecutar_metodo_mercado()
+
     if solo_cuotas:
         logger.info(
             f"{region_name}: {len(all_fixtures)} partidos con cuotas actualizadas "
@@ -498,6 +502,24 @@ async def send_daily_ligas_con_datos_analysis_mediodia():
     jornada: ver solo_cuotas en _send_daily_analysis_impl."""
     await send_daily_analysis(LIGAS_CON_DATOS, "Ligas con datos (repaso mediodía)", "📊", solo_cuotas=True)
     await _ejecutar_deteccion_de_valor()
+
+
+async def _ejecutar_metodo_mercado():
+    """Alertas en prueba del metodo mercado (ver metodo_mercado.py)."""
+    def _run():
+        conn = metodo_mercado.get_conn()
+        try:
+            avisos = metodo_mercado.detectar(conn)
+        finally:
+            conn.close()
+        if avisos:
+            value_bets.notificar_telegram(metodo_mercado.mensaje_avisos(avisos))
+
+    try:
+        await asyncio.to_thread(_run)
+    except Exception as e:
+        logger.error(f"Error en el metodo mercado: {e}")
+        errores.append(f"Fallo el metodo mercado: {e}")
 
 
 async def _ejecutar_deteccion_de_valor():

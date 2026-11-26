@@ -1,8 +1,10 @@
 import os
 import re
+import asyncio
 import logging
 import httpx
 
+import metodo_mercado
 from analyzer import analyze_match
 from bet_handler import handle_bet_command
 from image_bet_handler import process_bet_screenshot
@@ -28,7 +30,9 @@ envios_fallidos = 0
 async def send_message(chat_id, text: str, parse_mode: str = "Markdown") -> bool:
     global envios_fallidos
     async with httpx.AsyncClient(timeout=30) as client:
-        payload = {"chat_id": chat_id, "text": text, "parse_mode": parse_mode}
+        payload = {"chat_id": chat_id, "text": text}
+        if parse_mode:
+            payload["parse_mode"] = parse_mode
         r = await client.post(f"{TELEGRAM_API}/sendMessage", json=payload)
         if r.status_code == 400 and parse_mode and "parse entities" in r.text:
             # Un nombre con "_" o "*" rompe el Markdown: se reenvia en texto plano
@@ -66,6 +70,31 @@ def split_message(text: str, max_len: int = 4000) -> list[str]:
     return chunks
 
 
+VISTA_PATTERN = re.compile(r"^/vista(?:@\w+)?\s+#?(\d+)\s+(no|\d+(?:[.,]\d+)?)$", re.IGNORECASE)
+
+
+def _procesar_vista(chat_id, text: str) -> str:
+    permitidos = [c.strip() for c in os.getenv("NOTIFY_CHAT_IDS", "").split(",") if c.strip()]
+    if str(chat_id) not in permitidos:
+        return "Este chat no puede anotar cuotas (revisa NOTIFY_CHAT_IDS en el servidor)."
+    m = VISTA_PATTERN.match(text)
+    if not m:
+        return "Formato: /vista 12 1.85  o  /vista 12 no"
+    valor = m.group(2).lower()
+    cuota = 0.0 if valor == "no" else float(valor.replace(",", "."))
+    if valor != "no" and not 1 < cuota < 1000:
+        return "La cuota tiene que ser mayor que 1 (formato decimal, ej. 1.85)."
+    try:
+        conn = metodo_mercado.get_conn()
+        try:
+            return metodo_mercado.registrar_vista(conn, int(m.group(1)), cuota)
+        finally:
+            conn.close()
+    except Exception as e:
+        logger.error(f"/vista: {type(e).__name__}: {e}")
+        return "No se pudo anotar, intentalo en un rato."
+
+
 async def handle_update(data: dict):
     message = data.get("message") or data.get("edited_message")
     if not message:
@@ -91,6 +120,11 @@ async def handle_update(data: dict):
     # /start or /help
     if text.startswith("/start") or text.startswith("/help"):
         await send_message(chat_id, HELP_TEXT)
+        return
+
+    # /vista — cuota que el usuario ve en la casa (prueba del metodo mercado)
+    if text.startswith("/vista"):
+        await send_message(chat_id, await asyncio.to_thread(_procesar_vista, chat_id, text), parse_mode=None)
         return
 
     # /picks — lanza el analisis completo (informes + ranking de picks) al momento

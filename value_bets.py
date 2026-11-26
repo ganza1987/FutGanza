@@ -59,6 +59,8 @@ import psycopg2
 import psycopg2.extras
 import requests
 
+import metodo_mercado
+
 DATABASE_URL = os.getenv("DATABASE_URL", "")
 
 # Notificacion por Telegram (opcional): si estas dos variables estan
@@ -1144,6 +1146,9 @@ def main():
             comparar_metodos_en_vivo(conn)
         elif args.resumen_semanal:
             enviar_resumen_semanal_telegram(conn)
+            texto = metodo_mercado.resumen(conn)
+            print(texto)
+            notificar_telegram(texto)
         elif args.backtest:
             modo_backtest(conn)
         else:
