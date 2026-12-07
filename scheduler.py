@@ -512,8 +512,9 @@ async def _ejecutar_metodo_mercado():
             avisos = metodo_mercado.detectar(conn)
         finally:
             conn.close()
-        if avisos:
-            value_bets.notificar_telegram(metodo_mercado.mensaje_avisos(avisos))
+        fallidos = metodo_mercado.enviar_avisos(avisos)
+        if fallidos:
+            errores.append(f"Telegram rechazo {fallidos} alerta(s) del metodo mercado")
 
     try:
         await asyncio.to_thread(_run)

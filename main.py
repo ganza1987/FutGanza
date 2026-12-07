@@ -21,7 +21,11 @@ async def set_webhook():
         return
     url = f"https://api.telegram.org/bot{TELEGRAM_TOKEN}/setWebhook"
     async with httpx.AsyncClient() as client:
-        r = await client.post(url, json={"url": f"{WEBHOOK_URL}/webhook"})
+        r = await client.post(url, json={
+            "url": f"{WEBHOOK_URL}/webhook",
+            # callback_query = toques en los botones de las alertas
+            "allowed_updates": ["message", "edited_message", "callback_query"],
+        })
         logger.info(f"Webhook set: {r.json()}")
 
 

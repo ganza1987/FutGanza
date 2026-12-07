@@ -95,7 +95,50 @@ def _procesar_vista(chat_id, text: str) -> str:
         return "No se pudo anotar, intentalo en un rato."
 
 
+BOTON_PATTERN = re.compile(r"^v:(\d+):([sbn])$")
+
+
+def _anotar_boton(alerta_id: int, codigo: str):
+    conn = metodo_mercado.get_conn()
+    try:
+        return metodo_mercado.registrar_boton(conn, alerta_id, codigo)
+    finally:
+        conn.close()
+
+
+async def _procesar_boton(pulsacion: dict):
+    """Toque en un boton de una alerta del metodo mercado."""
+    mensaje = pulsacion.get("message") or {}
+    chat_id = (mensaje.get("chat") or {}).get("id")
+    permitidos = [c.strip() for c in os.getenv("NOTIFY_CHAT_IDS", "").split(",") if c.strip()]
+    m = BOTON_PATTERN.match(pulsacion.get("data", ""))
+    anotado = None
+    if str(chat_id) not in permitidos:
+        texto = "Este chat no puede anotar (revisa NOTIFY_CHAT_IDS en el servidor)."
+    elif not m:
+        texto = "Boton no reconocido."
+    else:
+        try:
+            anotado = await asyncio.to_thread(_anotar_boton, int(m.group(1)), m.group(2))
+            texto = anotado[0] if anotado else "Esa alerta ya no existe."
+        except Exception as e:
+            logger.error(f"boton: {type(e).__name__}: {e}")
+            texto = "No se pudo anotar, intentalo en un rato."
+    async with httpx.AsyncClient(timeout=15) as client:
+        await client.post(f"{TELEGRAM_API}/answerCallbackQuery",
+                          json={"callback_query_id": pulsacion["id"], "text": texto})
+        if anotado:  # marca en el propio mensaje lo que se ha anotado
+            await client.post(f"{TELEGRAM_API}/editMessageReplyMarkup", json={
+                "chat_id": chat_id, "message_id": mensaje["message_id"],
+                "reply_markup": metodo_mercado.botones(int(m.group(1)), anotado[1], m.group(2)),
+            })
+
+
 async def handle_update(data: dict):
+    if data.get("callback_query"):
+        await _procesar_boton(data["callback_query"])
+        return
+
     message = data.get("message") or data.get("edited_message")
     if not message:
         return

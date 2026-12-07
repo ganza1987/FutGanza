@@ -5,18 +5,22 @@ justo, que se saca de las cuotas de Pinnacle quitando el margen. Usa solo la
 captura recien hecha, para no avisar de cuotas viejas.
 
 Lo que hay que averiguar es si esas cuotas existen de verdad al ir a apostar:
-el usuario contesta al bot con /vista <numero> <cuota que ve | no>.
+cada aviso lleva botones y con un toque queda anotado lo que vio el usuario
+(el comando /vista <numero> <cuota | no> sigue valiendo).
 
 Los parametros se fijaron antes de empezar la prueba; cambiarlos a mitad
 invalida la comparacion.
 """
 import json
+import math
 import os
+import time
 from datetime import timedelta
 from zoneinfo import ZoneInfo
 
 import psycopg2
 import psycopg2.extras
+import requests
 
 # De las casas del usuario, las unicas con cuotas en API-Football
 CASAS = ("Bet365", "William Hill")
@@ -59,6 +63,8 @@ def crear_tabla(conn):
                 UNIQUE (fixture_id, mercado, seleccion)
             )
         """)
+        # 'si' = seguia compensando, 'baja' = habia bajado, 'no' = no estaba
+        cur.execute("ALTER TABLE alertas_mercado ADD COLUMN IF NOT EXISTS vista TEXT")
     conn.commit()
 
 
@@ -111,7 +117,8 @@ def buscar_oportunidades(casas: dict) -> list[dict]:
 
 
 def cuota_minima(prob_justa: float) -> float:
-    return (1 + VENTAJA_MINIMA) / prob_justa
+    """Redondeada hacia arriba a 2 decimales, como se ven las cuotas."""
+    return math.ceil((1 + VENTAJA_MINIMA) / prob_justa * 100 - 1e-9) / 100
 
 
 def etiqueta(mercado: str, seleccion: str, local: str, visitante: str) -> str:
@@ -180,9 +187,9 @@ def liquidar(conn):
     conn.commit()
 
 
-def detectar(conn) -> list[str]:
-    """Guarda las oportunidades nuevas de los partidos por jugar y devuelve el
-    texto de cada aviso (sin repetir las ya avisadas)."""
+def detectar(conn) -> list[dict]:
+    """Guarda las oportunidades nuevas de los partidos por jugar y devuelve un
+    aviso {"id", "texto", "minima"} por cada una (sin repetir las ya avisadas)."""
     liquidar(conn)
     avisos = []
     with conn.cursor() as cur:
@@ -208,37 +215,83 @@ def detectar(conn) -> list[str]:
                 if not nueva:
                     continue
                 hora = inicio.replace(tzinfo=ZoneInfo("UTC")).astimezone(ZoneInfo("Europe/Madrid"))
-                avisos.append(
-                    f"#{nueva[0]} *{local} vs {visitante}* ({hora:%d/%m %H:%M})\n"
-                    f"{etiqueta(o['mercado'], o['seleccion'], local, visitante)}\n"
-                    f"{o['casa']}: *{o['cuota']:.2f}* (minima {cuota_minima(o['prob_justa']):.2f})"
-                )
+                minima = cuota_minima(o["prob_justa"])
+                avisos.append({"id": nueva[0], "minima": minima, "texto": (
+                    "🔎 PRUEBA: mira esta cuota (no apostar)\n\n"
+                    f"{local} vs {visitante}\n{hora:%d/%m %H:%M}\n\n"
+                    f"Apuesta: {etiqueta(o['mercado'], o['seleccion'], local, visitante)}\n"
+                    f"{o['casa']} pagaba: {o['cuota']:.2f}\n"
+                    f"Compensa si ahora ves {minima:.2f} o mas"
+                )})
     conn.commit()
     return avisos
 
 
-def mensaje_avisos(avisos: list[str]) -> str:
-    return "\n\n".join(
-        ["🧪 *PRUEBA metodo mercado* (no apostar todavia)"]
-        + avisos
-        + ["Mira la cuota en la casa y contesta con el numero:\n/vista 12 1.85\n/vista 12 no (si ya no esta)"]
-    )
+def botones(alerta_id: int, minima: float, elegido: str | None = None) -> dict:
+    opciones = (("s", f"✅ {minima:.2f} o mas"), ("b", "❌ Menos"), ("n", "🚫 No esta"))
+    return {"inline_keyboard": [[
+        {"text": ("● " if codigo == elegido else "") + texto, "callback_data": f"v:{alerta_id}:{codigo}"}
+        for codigo, texto in opciones
+    ]]}
+
+
+def enviar_avisos(avisos: list[dict]) -> int:
+    """Un mensaje con botones por aviso. Devuelve cuantos envios fallaron."""
+    token = os.getenv("TELEGRAM_TOKEN", "")
+    chats = [c.strip() for c in os.getenv("NOTIFY_CHAT_IDS", "").split(",") if c.strip()]
+    if not token or not chats:
+        return 0
+    url = f"https://api.telegram.org/bot{token}/sendMessage"
+    fallidos = 0
+    for chat_id in chats:
+        for a in avisos:
+            cuerpo = {"chat_id": chat_id, "text": a["texto"], "reply_markup": botones(a["id"], a["minima"])}
+            try:
+                r = requests.post(url, json=cuerpo, timeout=15)
+                if r.status_code == 429:  # Telegram pide esperar
+                    time.sleep(r.json().get("parameters", {}).get("retry_after", 5) + 1)
+                    r = requests.post(url, json=cuerpo, timeout=15)
+                if r.status_code != 200:
+                    fallidos += 1
+                    print(f"[AVISO] Telegram rechazo la alerta #{a['id']}: {r.text}")
+            except Exception as e:
+                fallidos += 1
+                # Sin el detalle del error: la URL lleva el token
+                print(f"[AVISO] Error enviando la alerta #{a['id']}: {type(e).__name__}")
+            time.sleep(1)
+    return fallidos
+
+
+def registrar_boton(conn, alerta_id: int, codigo: str) -> tuple[str, float] | None:
+    """codigo: s / b / n. Devuelve (texto de confirmacion, cuota minima)."""
+    crear_tabla(conn)
+    vista = {"s": "si", "b": "baja", "n": "no"}[codigo]
+    with conn.cursor() as cur:
+        cur.execute("UPDATE alertas_mercado SET vista = %s, cuota_vista = NULL WHERE id = %s RETURNING prob_justa",
+                    (vista, alerta_id))
+        fila = cur.fetchone()
+    conn.commit()
+    if not fila:
+        return None
+    texto = {"si": "Anotado: sigue compensando", "baja": "Anotado: habia bajado", "no": "Anotado: no estaba"}[vista]
+    return texto, cuota_minima(float(fila[0]))
 
 
 def registrar_vista(conn, alerta_id: int, cuota: float) -> str:
     """cuota=0 significa que ya no estaba. Devuelve el texto de respuesta."""
     crear_tabla(conn)
     with conn.cursor() as cur:
-        cur.execute("UPDATE alertas_mercado SET cuota_vista = %s WHERE id = %s RETURNING prob_justa",
-                    (cuota, alerta_id))
+        cur.execute("SELECT prob_justa FROM alertas_mercado WHERE id = %s", (alerta_id,))
         fila = cur.fetchone()
+        if not fila:
+            return f"No existe la alerta #{alerta_id}."
+        minima = cuota_minima(float(fila[0]))
+        vista = "no" if not cuota else ("si" if cuota >= minima - 0.001 else "baja")
+        cur.execute("UPDATE alertas_mercado SET cuota_vista = %s, vista = %s WHERE id = %s", (cuota, vista, alerta_id))
     conn.commit()
-    if not fila:
-        return f"No existe la alerta #{alerta_id}."
     if not cuota:
         return f"Anotado: #{alerta_id} ya no estaba."
-    minima = cuota_minima(float(fila[0]))
-    estado = "sigue compensando" if cuota >= minima - 0.005 else "ya no compensa"
+    estado = "sigue compensando" if vista == "si" else "ya no compensa"
     return f"Anotado: #{alerta_id} a {cuota:.2f}, {estado} (minima {minima:.2f})."
 
 
@@ -248,12 +301,12 @@ def resumen(conn) -> str:
         cur.execute("SELECT * FROM alertas_mercado")
         filas = cur.fetchall()
     lineas = ["🧪 *Prueba metodo mercado*", f"Alertas: {len(filas)}"]
-    revisadas = [f for f in filas if f["cuota_vista"] is not None]
+    revisadas = [f for f in filas if f["vista"]]
     if revisadas:
-        validas = sum(float(f["cuota_vista"]) >= cuota_minima(float(f["prob_justa"])) - 0.005 for f in revisadas)
+        validas = sum(f["vista"] == "si" for f in revisadas)
         lineas.append(f"Comprobadas por ti: {len(revisadas)}, seguian compensando {validas} ({100 * validas / len(revisadas):.0f}%)")
     else:
-        lineas.append("Aun no has comprobado ninguna con /vista.")
+        lineas.append("Aun no has comprobado ninguna con los botones.")
     jugadas = [f for f in filas if f["resultado"] in ("hit", "miss")]
     if jugadas:
         roi = 100 * sum(float(f["cuota"]) - 1 if f["resultado"] == "hit" else -1 for f in jugadas) / len(jugadas)
