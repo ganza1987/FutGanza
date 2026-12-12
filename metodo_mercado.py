@@ -22,6 +22,12 @@ import psycopg2
 import psycopg2.extras
 import requests
 
+# Silenciado el 2026-12-12: las cuotas de API-Football llegan con 3-4 horas de
+# retraso (se actualizan en lotes), asi que los avisos ya iban desfasados cuando
+# el usuario los miraba. Las alertas se siguen detectando y guardando; solo se
+# deja de mandarlas a Telegram hasta tener una fuente de cuotas mas fresca.
+ENVIAR_AVISOS = False
+
 # De las casas del usuario, las unicas con cuotas en API-Football
 CASAS = ("Bet365", "William Hill")
 REFERENCIA = "Pinnacle"
